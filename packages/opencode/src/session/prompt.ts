@@ -1976,6 +1976,21 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         Effect.map((x) => x.flat().map(assign)),
       )
 
+      // Guard: reject the message if no resolved part carries substantive content.
+      // A message with only empty/ignored text or only droppable file types
+      // (text/plain, application/x-directory) would become an empty-content user
+      // message after the send-side filter (message-v2.ts), which Bedrock/Anthropic
+      // reject with 400.  Catch it here so no empty row is ever persisted.
+      if (!hasSubstantiveContent(parts as MessageV2.Part[])) {
+        log.info("dropping empty-content user message (no substantive parts)", {
+          sessionID: input.sessionID,
+          messageID: info.id,
+          partCount: parts.length,
+          partTypes: parts.map((p) => p.type),
+        })
+        return { info, parts: [] }
+      }
+
       yield* plugin.trigger(
         "chat.message",
         {
@@ -4235,6 +4250,21 @@ export const defaultLayer = Layer.suspend(() =>
     ),
   ),
 )
+/**
+ * Returns true when at least one resolved user-message part carries substantive
+ * content that will survive the send-side filter (message-v2.ts).  Used by
+ * createUserMessage to reject empty-content messages before they are persisted.
+ */
+export function hasSubstantiveContent(parts: readonly MessageV2.Part[]): boolean {
+  return parts.some((p) => {
+    if (p.type === "text" && !p.ignored && p.text.trim().length > 0) return true
+    if (p.type === "file" && p.mime !== "text/plain" && p.mime !== "application/x-directory") return true
+    // checkpoint / compaction / subtask parts always produce text at send time
+    if (p.type === "checkpoint" || p.type === "compaction" || p.type === "subtask") return true
+    return false
+  })
+}
+
 export const PromptInput = z.object({
   sessionID: SessionID.zod,
   messageID: MessageID.zod.optional(),
@@ -4307,7 +4337,7 @@ export const PromptInput = z.object({
           ref: "SubtaskPartInput",
         }),
     ]),
-  ),
+  ).min(1, "parts must contain at least one element"),
 })
 export type PromptInput = z.infer<typeof PromptInput>
 
