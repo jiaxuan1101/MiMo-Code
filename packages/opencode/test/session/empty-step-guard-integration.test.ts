@@ -1,18 +1,23 @@
 /**
- * Integration tests for the empty/no-op tool-call loop guard (handleEmptyStep +
+ * Integration tests for the empty tool-call retry guard (autoRetryEmptyToolCall +
  * isEmptyStep). Driven end-to-end through Session.prompt against a scripted
  * HTTP LLM stub — same harness as classify-integration.test.ts.
  *
  * Root cause this guards: a degraded model can spin by emitting empty/no-op
  * steps (empty terminal, or a tool call with empty arguments). TEXT_NGRAM only
  * inspects text and stepSignature drops zero-tool steps, so neither counts the
- * loop. The guard escalates soft (remind → replan) up to
- * EMPTY_STEP_MAX_RECOVERY, then HARD-HALTS the turn.
+ * loop.
  *
- * EMPTY_STEP_MAX_RECOVERY defaults to 2, so the ladder is:
- *   step 1 (empty) → streak 1 → REMIND nudge, continue
- *   step 2 (empty) → streak 2 → REPLAN nudge, continue
- *   step 3 (empty) → streak 3 > 2 → terminal error, break
+ * Design: a SINGLE empty tool call is an invalid output — it IMMEDIATELY
+ * triggers a RETRY that makes the model re-emit a valid call. The bad
+ * assistant turn is DISCARDED (error-tagged) and a synthetic user turn is
+ * appended to re-drive generation. On exhaustion (EMPTY_TOOL_CALL_RETRY_LIMIT
+ * retries) the turn is terminated.
+ *
+ * EMPTY_TOOL_CALL_RETRY_LIMIT defaults to 2, so the ladder is:
+ *   call 1 (empty) → retry 1 (error-tagged, synthetic user appended)
+ *   call 2 (empty) → retry 2 (error-tagged, synthetic user appended)
+ *   call 3 (empty) → exhaustion → terminal error, break
  * i.e. exactly 3 model calls before the turn is halted.
  */
 
@@ -22,7 +27,8 @@ import { Effect, Layer } from "effect"
 import { Instance } from "../../src/project/instance"
 import { Session } from "../../src/session"
 import { SessionPrompt } from "../../src/session/prompt"
-import { EMPTY_STEP_MAX_RECOVERY } from "../../src/session/prompt/empty-step-detection"
+import { MessageV2 } from "../../src/session/message-v2"
+import { Flag } from "../../src/flag/flag"
 import { Log } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
 import { startScriptedLLMServer, emptyStopResponse, textStopResponse, toolCallStopResponse } from "../lib/scripted-llm-server"
@@ -53,16 +59,14 @@ function writeConfig(dir: string, origin: string) {
   )
 }
 
-describe("empty/no-op tool-call loop guard — integration", () => {
-  test("repeated empty-args tool calls HARD-HALT the turn instead of looping forever", async () => {
+describe("empty tool-call retry — integration", () => {
+  test("repeated empty steps exhaust retries and halt the turn", async () => {
     await using tmp = await tmpdir({ git: true })
-    // Every response is a tool call with empty args ({}). The stub repeats its
-    // last entry forever, so if the guard failed to halt this would spin
-    // indefinitely. We assert it terminates. (This is the specific "frontier
-    // model emits tool call with no args" pathology the guard targets.)
-    const stub = startScriptedLLMServer([
-      { lines: toolCallStopResponse({ id: "call_1", name: "read", args: "{}" }) },
-    ])
+    // Every response is an empty stop step. The stub repeats its last entry
+    // forever, so if the retry guard failed to halt this would spin indefinitely
+    // (the test would hang / time out). We assert it terminates after retries
+    // are exhausted.
+    const stub = startScriptedLLMServer([{ lines: emptyStopResponse() }])
     try {
       await writeConfig(tmp.path, stub.origin)
       await Instance.provide({
@@ -80,7 +84,8 @@ describe("empty/no-op tool-call loop guard — integration", () => {
               })
               expect(result.info.role).toBe("assistant")
               if (result.info.role === "assistant") expect(result.info.error).toBeDefined()
-              expect(stub.captures.length).toBe(EMPTY_STEP_MAX_RECOVERY + 1)
+              // Bounded: EMPTY_TOOL_CALL_RETRY_LIMIT retries + 1 initial call.
+              expect(stub.captures.length).toBe(Flag.MIMOCODE_EMPTY_TOOL_CALL_RETRY_LIMIT + 1)
             }),
           ),
       })
@@ -89,48 +94,12 @@ describe("empty/no-op tool-call loop guard — integration", () => {
     }
   })
 
-  test("empty terminal (no tool call, no text) is NOT halted by the empty-step guard", async () => {
-    await using tmp = await tmpdir({ git: true })
-    // Empty terminal used to be flagged (b-branch) and could hard-halt the turn
-    // after EMPTY_STEP_MAX_RECOVERY. It is now allowed by isEmptyStep — no
-    // client tool call means nothing to loop-guard. Other invalid-output
-    // handling (autoContinueInvalidOutput) may still nudge, but the guard's
-    // terminal error must not fire.
-    const stub = startScriptedLLMServer([{ lines: emptyStopResponse() }])
-    try {
-      await writeConfig(tmp.path, stub.origin)
-      await Instance.provide({
-        directory: tmp.path,
-        fn: () =>
-          run(
-            Effect.gen(function* () {
-              const sessions = yield* Session.Service
-              const prompt = yield* SessionPrompt.Service
-              const session = yield* sessions.create({ title: "empty-terminal-allowed" })
-              const result = yield* prompt.prompt({
-                sessionID: session.id,
-                agent: "build",
-                parts: [{ type: "text", text: "Do the task." }],
-              })
-              expect(result.info.role).toBe("assistant")
-              // The empty-step guard specifically must NOT be the terminator.
-              if (result.info.role === "assistant" && result.info.error) {
-                expect(result.info.error.data?.message ?? "").not.toContain("Empty tool call loop detected")
-              }
-            }),
-          ),
-      })
-    } finally {
-      await stub.stop()
-    }
-  })
-
-  test("a single empty-args tool call recovers when the next step produces a real answer (no halt)", async () => {
+  test("a single empty step triggers retry and recovers on next valid answer", async () => {
     await using tmp = await tmpdir({ git: true })
     const stub = startScriptedLLMServer([
-      // step 1: empty-args tool call → streak 1 → REMIND nudge, continue
-      { lines: toolCallStopResponse({ id: "call_1", name: "read", args: "{}" }) },
-      // step 2: real answer → streak reset, loop exits cleanly
+      // call 1: empty terminal → retry (error-tagged, synthetic user appended)
+      { lines: emptyStopResponse() },
+      // call 2: real answer → loop exits cleanly
       { lines: textStopResponse("here is the real answer") },
     ])
     try {
@@ -148,10 +117,56 @@ describe("empty/no-op tool-call loop guard — integration", () => {
                 agent: "build",
                 parts: [{ type: "text", text: "Do the task." }],
               })
+              // First empty call → retry; second call → valid text. 2 total LLM calls.
               expect(stub.captures.length).toBe(2)
               expect(result.info.role).toBe("assistant")
               if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
               expect(result.parts.some((p) => p.type === "text" && p.text === "here is the real answer")).toBe(true)
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("single empty step is discarded (error-tagged) from context", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const stub = startScriptedLLMServer([
+      { lines: emptyStopResponse() },
+      { lines: textStopResponse("final answer after retry") },
+    ])
+    try {
+      await writeConfig(tmp.path, stub.origin)
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "empty-step-discard" })
+              const result = yield* prompt.prompt({
+                sessionID: session.id,
+                agent: "build",
+                parts: [{ type: "text", text: "Do the task." }],
+              })
+              // The first (empty) assistant turn should be error-tagged (discarded)
+              // and not kept in context. The second turn should be the valid one.
+              const messages = yield* sessions.messages({ sessionID: session.id, agentID: "main" })
+              const assistantMessages = messages.filter(
+                (m) => m.info.role === "assistant",
+              ) as Array<{ info: MessageV2.Assistant; parts: MessageV2.Part[] }>
+              // First assistant message should have an error (discarded)
+              expect(assistantMessages.length).toBeGreaterThanOrEqual(1)
+              if (assistantMessages[0]) {
+                expect(assistantMessages[0].info.error).toBeDefined()
+                expect(assistantMessages[0].info.error?.name).toBe("EmptyToolCallError")
+              }
+              // Final result should have no error
+              if (result.info.role === "assistant") {
+                expect(result.info.error).toBeUndefined()
+              }
             }),
           ),
       })
