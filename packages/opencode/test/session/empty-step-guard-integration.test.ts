@@ -31,7 +31,7 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { Flag } from "../../src/flag/flag"
 import { Log } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
-import { startScriptedLLMServer, emptyStopResponse, textStopResponse, toolCallStopResponse } from "../lib/scripted-llm-server"
+import { startScriptedLLMServer, emptyStopResponse, textStopResponse } from "../lib/scripted-llm-server"
 
 void Log.init({ print: false })
 
@@ -82,6 +82,7 @@ describe("empty tool-call retry — integration", () => {
                 agent: "build",
                 parts: [{ type: "text", text: "Do the task." }],
               })
+              // Turn terminated (did not hang) with an error on the assistant.
               expect(result.info.role).toBe("assistant")
               if (result.info.role === "assistant") expect(result.info.error).toBeDefined()
               // Bounded: EMPTY_TOOL_CALL_RETRY_LIMIT retries + 1 initial call.

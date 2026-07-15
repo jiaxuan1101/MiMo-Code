@@ -3804,7 +3804,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           }
 
           if (outcome === "break") {
-            if (yield* taskGate(lastUser)) continue
             if (yield* goalGate(lastUser)) continue
             break
           }
