@@ -105,6 +105,8 @@ import { InstanceState } from "@/effect"
 import { ActorTool, type ActorPromptOps } from "@/tool/actor"
 import { SessionRunState } from "./run-state"
 import { Goal } from "./goal"
+import { TaskGate, MAX_TASK_GATE_MAIN_REACT } from "@/task/gate"
+import { TaskGateState } from "@/task/gate-state"
 import { TaskRegistry } from "@/task/registry"
 import { EffectBridge } from "@/effect"
 import { Team } from "@/team"
@@ -296,6 +298,8 @@ export const layer = Layer.effect(
     const instruction = yield* Instruction.Service
     const state = yield* SessionRunState.Service
     const goal = yield* Goal.Service
+    const taskGateState = yield* TaskGateState.Service
+    const taskRegistry = yield* TaskRegistry.Service
 
     const revert = yield* SessionRevert.Service
     const summary = yield* SessionSummary.Service
@@ -2309,6 +2313,74 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           return true
         })
 
+        // model closes them with `task done` / `task abandon`. ReAct cap +
+        // counter mirror the goal gate; cap-exceeded allows stop with a
+        // warn log (no reportedStatus on main). owner=undefined picks up
+        // tasks orphaned by subagent gates that hit their own cap. Runs
+        // BEFORE goalGate because task state is cheaper to settle and a
+        // pending-task board pollutes any goal verdict.
+        const taskGate = Effect.fn("SessionPrompt.taskGate")(function* (lastUser: MessageV2.User) {
+          if ((agentID ?? "main") !== "main") return false
+          // If the main agent has the `task` tool stripped (Permission.disabled),
+          // a nudge to call `task done` is unsatisfiable and would re-loop to
+          // cap. Skip the gate entirely. Mirrors the canWrite skip in
+          // actor/spawn.ts (Permission.disabled(["write"], ...) check on
+          // forkAgentInfo). Per-session resolution means this checks the
+          // agent's static permission only (good enough for v1; session-
+          // level overrides re-enabling task on a denied agent are
+          // pathological and out of scope).
+          const mainAgent = yield* agents.get("main").pipe(Effect.orElseSucceed(() => undefined))
+          if (mainAgent && Permission.disabled(["task"], mainAgent.permission).has("task")) return false
+          // Per-message `tools` is the second tool-strip layer (llm.ts:720
+          // `input.user.tools?.[k] !== false` filter), separate from
+          // Permission.disabled. A slash command pinning a narrow toolset for
+          // its turn can drop `task` even when permission allows it; nudging
+          // is then unsatisfiable. Same skip rationale, narrower window.
+          if (lastUser.tools?.["task"] === false) return false
+
+          const count = yield* taskGateState.get(sessionID)
+          // runLoop is annotated `R = never`; TaskGate.decide raises a
+          // TaskRegistry.Service requirement that we close locally with the
+          // layer-resolved binding so it doesn't leak into runLoop's R-set.
+          const decision = yield* TaskGate.decide({
+            session_id: sessionID,
+            owner: undefined,
+            reactCount: count,
+            maxReact: MAX_TASK_GATE_MAIN_REACT,
+            mode: "main",
+          }).pipe(Effect.provideService(TaskRegistry.Service, taskRegistry))
+          if (!decision.needReentry) {
+            if (decision.capExceeded) {
+              yield* slog.warn("task gate hit cap; allowing stop", {
+                sessionID,
+                incompleteTasks: decision.incompleteTasks,
+              })
+            }
+            yield* taskGateState.clear(sessionID)
+            return false
+          }
+          yield* taskGateState.bump(sessionID)
+          const reentry = yield* sessions.updateMessage({
+            id: MessageID.ascending(),
+            role: "user" as const,
+            sessionID,
+            agentID: lastUser.agentID,
+            agent: lastUser.agent,
+            model: lastUser.model,
+            tools: lastUser.tools,
+            format: lastUser.format,
+            time: { created: Date.now() },
+          })
+          yield* sessions.updatePart({
+            id: PartID.ascending(),
+            messageID: reentry.id,
+            sessionID,
+            type: "text",
+            synthetic: true,
+            text: decision.reentryText,
+          } satisfies MessageV2.TextPart)
+          return true
+        })
 
         // Goal stop-condition gate (main agent only). Before honoring a stop,
         // an independent judge model reads the transcript and decides whether
@@ -2875,6 +2947,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             if (classification.type === "final" && classification.degraded)
               yield* slog.warn("degraded final on abnormal finish", { finish: lastAssistant.finish })
             if (classification.type !== "continue") {
+              if (yield* taskGate(lastUser)) continue
               if (yield* goalGate(lastUser)) continue
               yield* slog.info("exiting loop", { classification: classification.type })
               break
@@ -3803,6 +3876,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             // A hard halt is terminal — skip the ReAct re-entry gates so a
             // degraded model can't be re-driven into the same empty loop.
             if (hardHalt) break
+            if (yield* taskGate(lastUser)) continue
+            if (yield* taskGate(lastUser)) continue
             if (yield* goalGate(lastUser)) continue
             break
           }
@@ -3950,6 +4025,61 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         // writer (cases 2/3) or assemble context (case 1).
         yield* status.set(input.sessionID, { type: "busy" }).pipe(Effect.catch(() => Effect.void))
 
+        // Case 2: no usable checkpoint → actively spawn a writer and wait for
+        // it to finish, THEN rebuild from the freshly-written checkpoint.
+        // This is the user-decided semantics: /rebuild on a cold session
+        // produces the first checkpoint on the spot rather than deferring.
+        const hasCP = yield* checkpoint
+          .hasCheckpoint(input.sessionID)
+          .pipe(Effect.catch(() => Effect.succeed(false)))
+        if (!hasCP) {
+          const writerRunning = yield* checkpoint
+            .isWriterRunning(input.sessionID)
+            .pipe(Effect.catch(() => Effect.succeed(false)))
+          if (!writerRunning) {
+            // No checkpoint and no writer — start one. promptOps is declared
+            // in TryStartCheckpointWriterInput but never read by the writer
+            // (it spawns as a subagent via spawnRef), so a stub suffices.
+            yield* checkpoint
+              .tryStartCheckpointWriter({
+                sessionID: input.sessionID,
+                model: { providerID: model.providerID, modelID: model.modelID },
+                promptOps: {} as never,
+              })
+              .pipe(Effect.catch(() => Effect.succeed<"started" | "queued" | "skipped">("skipped")))
+          }
+          // Wait for the writer to finish. waitForWriter has its own 5-min
+          // safety bound (checkpoint.ts:985). On "success" the checkpoint file
+          // is on disk and the watermark is advanced; on "failure" or
+          // "no-writer" we fall through and let rebuildFromCheckpoint try
+          // whatever exists (or show the no-checkpoint message).
+          const writerOutcome = yield* checkpoint
+            .waitForWriter(input.sessionID)
+            .pipe(Effect.catch(() => Effect.succeed<"success" | "failure" | "no-writer">("failure")))
+          if (writerOutcome !== "success") {
+            // Writer failed or wasn't running — tell the user. noReply since
+            // there's nothing for the model to respond to.
+            const result = yield* prompt({
+              sessionID: input.sessionID,
+              messageID: input.messageID,
+              agent: agentName,
+              parts: [
+                {
+                  type: "text",
+                  text: "No checkpoint is available to rebuild from yet — continue the conversation and a checkpoint will be written automatically.",
+                  synthetic: true,
+                },
+              ],
+              noReply: true,
+            })
+            yield* status.set(input.sessionID, { type: "idle" }).pipe(Effect.catch(() => Effect.void))
+            return result
+          }
+          // Writer succeeded — fall through to rebuildFromCheckpoint which
+          // will now find the freshly-written checkpoint and insert the
+          // boundary.
+        }
+
         const inserted = yield* rebuildFromCheckpoint({
           sessionID: input.sessionID,
           msgs,
@@ -3959,10 +4089,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         }).pipe(Effect.catch(() => Effect.succeed(false)))
 
         if (!inserted) {
-          // No checkpoint available — tell the user rather than silently doing
-          // nothing. Return a synthetic message WITHOUT entering the runLoop
-          // (noReply: true) so no model response is generated. Clear idle
-          // status since the Runner won't handle it in this path.
+          // Defensive: writer succeeded but boundary insertion still failed
+          // (e.g. renderRebuildContext returned empty — degraded state).
+          // Fall back to the no-checkpoint message.
           const result = yield* prompt({
             sessionID: input.sessionID,
             messageID: input.messageID,
@@ -4184,6 +4313,7 @@ export const defaultLayer = Layer.suspend(() =>
         CrossSpawnSpawner.defaultLayer,
         Inbox.defaultLayer,
         Goal.defaultLayer,
+        TaskGateState.defaultLayer,
         TaskRegistry.defaultLayer,
       ),
     ),
