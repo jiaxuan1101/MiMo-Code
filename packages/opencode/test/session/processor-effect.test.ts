@@ -860,8 +860,8 @@ it.live("session.processor effect tests: empty tool calls execute normally (retr
         const { processors, session, provider } = yield* boot()
 
         // Single response with 3 empty tool calls: two {}, one {_meta:'harmless'}.
-        // The processor no longer has a threshold-halt guard — empty tool calls
-        // execute normally. Retry logic lives in the prompt loop (autoRetryEmptyToolCall).
+        // The processor has no threshold-halt guard — empty tool calls
+        // execute normally.
         yield* llm.push(
           raw({
             head: [

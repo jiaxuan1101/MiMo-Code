@@ -55,10 +55,7 @@ import {
   TEXT_NGRAM_RECOVERY_REMIND,
   TEXT_NGRAM_RECOVERY_REPLAN,
 } from "../session/prompt/text-ngram-detection"
-import {
-  isEmptyStep,
-  type IsEmptyStepOptions,
-} from "../session/prompt/empty-step-detection"
+
 import { builtinSkillRoot, matchDocumentSkills } from "@/skill/builtin/extract"
 import { ToolRegistry } from "../tool"
 import { MCP } from "../mcp"
@@ -246,7 +243,8 @@ const PREDICT_NUDGE = `Based on the conversation above, write the user's most li
 const OUTPUT_LENGTH_CONTINUATION_LIMIT = Flag.MIMOCODE_OUTPUT_LENGTH_CONTINUATION_LIMIT
 const INVALID_OUTPUT_CONTINUATION_LIMIT = Flag.MIMOCODE_INVALID_OUTPUT_CONTINUATION_LIMIT
 const TEXT_TOOL_CALL_RETRY_LIMIT = Flag.MIMOCODE_TEXT_TOOL_CALL_RETRY_LIMIT
-const EMPTY_TOOL_CALL_RETRY_LIMIT = Flag.MIMOCODE_EMPTY_TOOL_CALL_RETRY_LIMIT
+const CALL_PREAMBLE_LEAK_RETRY_LIMIT = Flag.MIMOCODE_CALL_PREAMBLE_LEAK_RETRY_LIMIT
+
 
 const log = Log.create({ service: "session.prompt" })
 
@@ -305,28 +303,6 @@ export const layer = Layer.effect(
     const llm = yield* LLM.Service
     const actorRegistry = yield* ActorRegistry.Service
     const inbox = yield* Inbox.Service
-
-    // Build a lookup: tool name → whether its parameter schema has required
-    // fields. Tools whose schema is z.object({}) (no required params) are
-    // called with {} legitimately and must NOT be flagged by isEmptyStep.
-    const toolDefs = yield* registry.all()
-    const toolHasRequiredArgs = new Map<string, boolean>()
-    for (const def of toolDefs) {
-      const schema = def.parameters
-      // z.object({}) has an empty shape — no required params.
-      if (schema instanceof z.ZodObject) {
-        const shape = schema.shape as Record<string, unknown>
-        const keys = Object.keys(shape)
-        // Tool has required args if any shape key is NOT wrapped in ZodOptional.
-        const hasRequired = keys.some((k) => !(shape[k] instanceof z.ZodOptional))
-        toolHasRequiredArgs.set(def.id, hasRequired)
-      } else {
-        // Unknown schema shape — assume it accepts args (safe default).
-        toolHasRequiredArgs.set(def.id, true)
-      }
-    }
-    const toolHasArgs: IsEmptyStepOptions["toolHasArgs"] = (name) =>
-      toolHasRequiredArgs.get(name) ?? true
 
     // Track sessions that have already shown the "loaded instructions" toast so we
     // surface it once per primary session rather than on every run-loop turn.
@@ -2163,10 +2139,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         // prose text instead of a structured tool_use). Local to runLoop so each
         // fresh user turn starts clean.
         let textToolCallRetries = 0
-        // Bounded retries for empty tool calls (model called a tool with
-        // empty/invalid arguments, or produced a fully empty terminal).
-        // Mirrors textToolCallRetries. Local to runLoop, resets per user turn.
-        let emptyToolCallRetries = 0
+        // Bounded retries for call-preamble leaks (provider emits junk text
+        // like "call:" or "code" before a real tool call). Local to runLoop,
+        // resets per user turn.
+        let callPreambleLeakRetries = 0
         const resolvedAgentID = agentID ?? "main"
         // Tracks plugin-driven cancellation (session.pre OR any session.userQuery.pre)
         // so session.post reports outcome="cancelled" instead of "error".
@@ -2719,53 +2695,55 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           return true
         })
 
-        // Empty tool-call retry. A single empty tool call (empty/invalid
-        // arguments, or a fully empty terminal) is an invalid output — it must
-        // IMMEDIATELY trigger a RETRY that makes the model re-emit a valid call.
-        // The bad assistant turn is DISCARDED from history (error-tagged), and a
-        // synthetic user turn is appended to re-drive generation — mirrors
-        // autoRetryTextToolCall exactly. On exhaustion the error stays terminal.
-        // Returns true ⇒ continue; false ⇒ break.
-        const autoRetryEmptyToolCall = Effect.fn("SessionPrompt.autoRetryEmptyToolCall")(function* (input: {
+        // Call-preamble leak retry. The provider leaks a tool-call preamble
+        // marker into assistant text — a junk text part like "call:", "code",
+        // or a bare tool name immediately before the real structured tool call.
+        // The bad assistant turn is DISCARDED from history (error-tagged) and
+        // a synthetic user turn re-drives generation. On exhaustion a
+        // persistent <tool-call-format> reminder is injected to suppress
+        // future leaks. Returns true ⇒ continue; false ⇒ break.
+        const autoRetryCallPreambleLeak = Effect.fn("SessionPrompt.autoRetryCallPreambleLeak")(function* (input: {
           lastUser: MessageV2.User
           assistant: MessageV2.Assistant
         }) {
-          // Never mask a genuine terminal outcome as an "empty loop": an errored
-          // step, a content-filter/error finish, or an already-resolved
-          // structured/summary step must fall through to its own classifier
-          // handler (writeContentFilterError / writeModelError / final). Those
-          // are terminal safety/error events, not a spinning no-op.
-          if (
-            input.assistant.error ||
-            input.assistant.summary ||
-            input.assistant.structured !== undefined ||
-            input.assistant.finish === "content-filter" ||
-            input.assistant.finish === "error"
-          ) {
+          if (input.assistant.error) return false
+          if (callPreambleLeakRetries >= CALL_PREAMBLE_LEAK_RETRY_LIMIT) {
+            // Exhausted — inject a persistent suppress reminder so the model
+            // stops emitting preamble junk in future steps.
+            const suppressMsg = yield* sessions.updateMessage({
+              id: MessageID.ascending(),
+              role: "user" as const,
+              sessionID: input.lastUser.sessionID,
+              agentID: input.lastUser.agentID,
+              agent: input.lastUser.agent,
+              model: input.lastUser.model,
+              tools: input.lastUser.tools,
+              format: input.lastUser.format,
+              time: { created: Date.now() },
+            })
+            yield* sessions.updatePart({
+              id: PartID.ascending(),
+              messageID: suppressMsg.id,
+              sessionID: suppressMsg.sessionID,
+              type: "text",
+              synthetic: true,
+              text: [
+                "<tool-call-format>",
+                "When you invoke a tool, emit ONLY the structured tool call itself. NEVER write any preamble text announcing the call — do not output \"call:\", \"code\", the tool name on its own line, or any label/marker before the tool call. These preambles are protocol noise: they render as duplicated junk to the user and compound across steps. Your assistant text should contain ONLY substantive content for the user. If you have nothing substantive to say before a tool call, emit the tool call with NO leading text at all. One \"call:\" or \"code\" line before a tool call is already a bug — never repeat it.",
+                "</tool-call-format>",
+              ].join("\n"),
+            } satisfies MessageV2.TextPart)
             return false
           }
-          const parts = MessageV2.parts(input.assistant.id)
-          if (!isEmptyStep(parts, { toolHasArgs })) return false
-          // Discard the bad turn from request history: toModelMessages skips a
-          // message whose info.error is set, so it can neither strand the
-          // conversation on an assistant turn nor poison later context.
-          input.assistant.error = new MessageV2.EmptyToolCallError({
-            message: "Model emitted an empty or argument-less tool call.",
+          // Tag the bad turn as discarded from history.
+          input.assistant.error = new MessageV2.CallPreambleLeakError({
+            message: "Provider leaked a tool-call preamble marker into assistant text.",
           }).toObject()
           yield* sessions.updateMessage(input.assistant)
-          if (emptyToolCallRetries >= EMPTY_TOOL_CALL_RETRY_LIMIT) {
-            yield* bus.publish(Session.Event.Error, {
-              sessionID: input.assistant.sessionID,
-              error: input.assistant.error,
-            })
-            return false
-          }
-          emptyToolCallRetries++
-          yield* slog.info("retrying empty tool call", { attempt: emptyToolCallRetries })
-          // Append a synthetic user turn so the discarded assistant becomes stale
-          // (classify staleness guard) AND the loop reaches generation — mirrors
-          // autoRetryTextToolCall. Without this the loop re-enters, re-detects
-          // the same turn, and burns retries with zero model calls.
+          callPreambleLeakRetries++
+          yield* slog.info("retrying call-preamble leak", { attempt: callPreambleLeakRetries })
+          // Synthetic user turn to re-drive generation (same pattern as
+          // autoRetryTextToolCall / autoRetryEmptyToolCall).
           const msg = yield* sessions.updateMessage({
             id: MessageID.ascending(),
             role: "user" as const,
@@ -2785,16 +2763,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             synthetic: true,
             text: [
               "<system-reminder>",
-              "Your previous tool call had empty or invalid arguments.",
-              "Re-issue a valid tool call with complete, non-empty arguments,",
-              "or reply to the user directly with plain text.",
-              "Do NOT emit another empty or argument-less tool call.",
+              "Your previous response contained a junk preamble line before the tool call",
+              "(\"call:\", \"code\", or the tool name on its own line). Re-issue the tool",
+              "call WITHOUT any leading text — emit the structured tool call directly.",
               "</system-reminder>",
             ].join("\n"),
           } satisfies MessageV2.TextPart)
           return true
         })
-
 
         // content-filter is terminal on first occurrence: re-sending the same
         // turn would just get filtered again, so there is no nudge / counter.
@@ -2945,11 +2921,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               yield* slog.info("exiting loop", { classification: classification.type })
               break
             }
-            // Empty tool-call retry (existing-assistant branch). A single
-            // empty tool call triggers immediate retry — discard bad turn +
-            // synthetic user message + continue. Catches empty tool calls
-            // before classify routes them to "continue" (pending tool parts).
-            if (yield* autoRetryEmptyToolCall({ lastUser, assistant: lastAssistant })) continue
+            if (classification.type === "call-preamble-leak") {
+              if (yield* autoRetryCallPreambleLeak({ lastUser, assistant: lastAssistant })) continue
+              yield* slog.info("exiting loop", { classification: classification.type })
+              break
+            }
             if (classification.type === "think-only" || classification.type === "invalid") {
               const reason = classification.type === "invalid" ? classification.reason : "think-only"
               if (yield* autoContinueInvalidOutput({ lastUser, assistant: lastAssistant, reason })) continue
@@ -3503,11 +3479,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 return "break" as const
               }
 
-              // Empty tool-call retry (fork branch). A single empty tool call
-              // triggers immediate retry — discard bad turn + synthetic user
-              // message + continue. On exhaustion, break.
-              if (yield* autoRetryEmptyToolCall({ lastUser, assistant: handle.message })) return "continue" as const
-
               const forkClassification = classifyAssistantStep({
                 phase: "after-process",
                 lastUser,
@@ -3525,6 +3496,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
               if (forkClassification.type === "text-tool-call") {
                 if (yield* autoRetryTextToolCall({ lastUser, assistant: handle.message })) return "continue" as const
+                return "break" as const
+              }
+              if (forkClassification.type === "call-preamble-leak") {
+                if (yield* autoRetryCallPreambleLeak({ lastUser, assistant: handle.message })) return "continue" as const
                 return "break" as const
               }
               if (forkClassification.type !== "continue" && !handle.message.error && format.type === "json_schema") {
@@ -3726,11 +3701,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               return "break" as const
             }
 
-            // Empty tool-call retry (main branch). A single empty tool call
-            // triggers immediate retry — discard bad turn + synthetic user
-            // message + continue. On exhaustion, break.
-            if (yield* autoRetryEmptyToolCall({ lastUser, assistant: handle.message })) return "continue" as const
-
             const classification = classifyAssistantStep({
               phase: "after-process",
               lastUser,
@@ -3748,6 +3718,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             }
             if (classification.type === "text-tool-call") {
               if (yield* autoRetryTextToolCall({ lastUser, assistant: handle.message })) return "continue" as const
+              return "break" as const
+            }
+            if (classification.type === "call-preamble-leak") {
+              if (yield* autoRetryCallPreambleLeak({ lastUser, assistant: handle.message })) return "continue" as const
               return "break" as const
             }
             if (classification.type !== "continue" && !handle.message.error && format.type === "json_schema") {

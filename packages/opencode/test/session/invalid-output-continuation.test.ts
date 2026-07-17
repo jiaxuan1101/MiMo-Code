@@ -14,7 +14,6 @@ import { Effect, Layer } from "effect"
 import { Instance } from "../../src/project/instance"
 import { Session } from "../../src/session"
 import { SessionPrompt } from "../../src/session/prompt"
-import { Flag } from "../../src/flag/flag"
 import { Log } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
 import {
@@ -107,41 +106,6 @@ describe("invalid-output continuation — integration", () => {
               expect(result.info.role).toBe("assistant")
               if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
               expect(result.parts.some((p) => p.type === "text" && p.text === "final answer")).toBe(true)
-            }),
-          ),
-      })
-    } finally {
-      await stub.stop()
-    }
-  })
-
-  test("repeated empty output exhausts retry limit and halts the turn", async () => {
-    await using tmp = await tmpdir({ git: true })
-    // Server repeats the last entry, so every call returns an empty stop.
-    // The empty tool-call retry guard (autoRetryEmptyToolCall) intercepts these
-    // and retries up to EMPTY_TOOL_CALL_RETRY_LIMIT, then terminates the turn.
-    const stub = startScriptedLLMServer([{ lines: emptyStopResponse() }])
-    try {
-      await writeConfig(tmp.path, stub.origin)
-      await Instance.provide({
-        directory: tmp.path,
-        fn: () =>
-          run(
-            Effect.gen(function* () {
-              const sessions = yield* Session.Service
-              const prompt = yield* SessionPrompt.Service
-              const session = yield* sessions.create({ title: "invalid-exhaust" })
-              const result = yield* prompt.prompt({
-                sessionID: session.id,
-                agent: "build",
-                parts: [{ type: "text", text: "Answer my question." }],
-              })
-              // EMPTY_TOOL_CALL_RETRY_LIMIT retries + 1 initial call.
-              expect(stub.captures.length).toBe(Flag.MIMOCODE_EMPTY_TOOL_CALL_RETRY_LIMIT + 1)
-              expect(result.info.role).toBe("assistant")
-              if (result.info.role === "assistant") {
-                expect(result.info.error).toBeDefined()
-              }
             }),
           ),
       })
